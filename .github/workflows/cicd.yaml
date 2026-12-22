@@ -1,45 +1,66 @@
-name: CI/CD Pipeline
+name: CI/CD
 
 on:
+  pull_request:
   push:
-    branches: [ "main" ]
+    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
-  build-and-deploy: ##a
+  validate:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout do código
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Instalar dependências
+        run: pip install -r requirements.txt httpx pytest
+      - name: Testar API
+        run: pytest -q
+      - name: Validar imagem
+        run: docker build -t hello-app:ci .
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ secrets.DOCKER_USERNAME }}/lucas-repositore:${{ github.sha }}
+
+      - name: Obter manifests
         uses: actions/checkout@v4
+        with:
+          repository: Lucasbianchleite/k8s-deploy
+          token: ${{ secrets.GH_PAT }}
+          path: k8s-deploy
+          persist-credentials: true
 
-      - name: Login no Docker Hub
-        run: echo "${{ secrets.DOCKER_PASSWORD }}" | docker login -u "${{ secrets.DOCKER_USERNAME }}" --password-stdin
-
-      - name: Build e Push da imagem Docker
-        run: |
-          IMAGE=${{ secrets.DOCKER_USERNAME }}/lucas-repositore
-          TAG=$(echo $GITHUB_SHA | cut -c1-7)
-
-          docker build -t $IMAGE:latest -t $IMAGE:$TAG .
-          docker push $IMAGE:latest
-          docker push $IMAGE:$TAG
-
-      - name: Atualizar manifestos no repositório k8s-deploy
+      - name: Atualizar imagem no GitOps
         env:
-          GH_PAT: ${{ secrets.GH_PAT }}
-          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          IMAGE: ${{ secrets.DOCKER_USERNAME }}/lucas-repositore:${{ github.sha }}
         run: |
-          git clone https://${GH_PAT}@github.com/Lucasbianchleite/k8s-deploy.git
           cd k8s-deploy
-
-          TAG=$(echo $GITHUB_SHA | cut -c1-7)
-          IMAGE="${DOCKER_USERNAME}/lucas-repositore:${TAG}"
-
-          # Substitui a linha da imagem no deployment.yaml
           sed -i "s|image: .*|image: ${IMAGE}|" deployment.yaml
-
-          git config user.name "github-actions"
-          git config user.email "actions@github.com"
+          if git diff --quiet -- deployment.yaml; then
+            echo "Manifest já está atualizado."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add deployment.yaml
-          git commit -m "Atualiza imagem para ${IMAGE}"
-          git push
+          git commit -m "deploy: atualizar imagem para ${IMAGE}"
+          git push origin HEAD:main
